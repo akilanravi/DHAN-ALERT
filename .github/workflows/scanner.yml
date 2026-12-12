@@ -1,15 +1,15 @@
-name: Supertrend 50% Retest Scanner
+name: Supertrend 50% Retest Scanner (All F&O + 3 Indices)
 
 on:
   schedule:
-    # Runs every 5 minutes during NSE market hours (09:15 to 14:20 IST = 03:45 to 08:50 UTC), Monday to Friday
-    - cron: '45-55/5 3 * * 1-5'
+    # Runs every 5 minutes during NSE market hours (09:25 to 14:15 IST = 03:55 to 08:45 UTC), Monday to Friday
+    - cron: '55 3 * * 1-5'
     - cron: '*/5 4-7 * * 1-5'
     - cron: '0-20/5 8 * * 1-5'
   workflow_dispatch:
     inputs:
       send_test:
-        description: 'Send a Telegram test message and verify DhanHQ connection'
+        description: 'Send a Telegram test message and verify DhanHQ + F&O universe discovery'
         required: false
         default: 'true'
         type: choice
@@ -44,10 +44,10 @@ jobs:
           SEND_TEST: ${{ github.event.inputs.send_test || 'false' }}
         run: python bot.py
 
-      - name: Persist Daily Alert State
+      - name: Persist Daily Alert State & Cached Universe
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add alert_state.json
-          git diff --staged --quiet || git commit -m "chore: update alert_state.json [skip ci]"
+          git add alert_state.json fno_universe.csv
+          git diff --staged --quiet || git commit -m "chore: update alert_state and fno_universe [skip ci]"
           git push
