@@ -1,10 +1,13 @@
 import os
+import io
 import json
 import time
+import threading
 import pytz
 import requests
 import numpy as np
 import pandas as pd
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -18,8 +21,13 @@ TG_CHAT_ID         = os.environ.get("TG_CHAT_ID", "")
 SEND_TEST          = os.environ.get("SEND_TEST", "false").lower() == "true"
 
 STATE_FILE         = Path("alert_state.json")
-SYMBOLS_FILE       = Path("symbols.csv")
+UNIVERSE_FILE      = Path("fno_universe.csv")
+SCRIP_MASTER_URL   = "https://images.dhan.co/api-data/api-scrip-master.csv"
 IST                = pytz.timezone("Asia/Kolkata")
+
+# Rate Limiting & Concurrency (DhanHQ Data API limit is 5 req/sec)
+MAX_WORKERS        = 4
+MIN_REQ_INTERVAL   = 0.23   # ~4.35 requests/sec across all threads (safe buffer under 5 req/sec)
 
 # Strategy Parameters (Matches Strict Backtest + 14:15 Cutoff)
 MAX_TRADES_PER_DAY = 2
@@ -50,17 +58,162 @@ ATR_SL_MULT        = 0.5
 
 
 # ==========================================
-# 2. STATE MANAGEMENT (ANTI-DUPLICATE & 2/DAY CAP)
+# 2. GLOBAL THREAD-SAFE RATE LIMITER
+# ==========================================
+_rate_lock = threading.Lock()
+_last_call_ts = 0.0
+
+
+def dhan_post(url: str, payload: dict, retries: int = 2) -> dict:
+    global _last_call_ts
+    headers = {
+        "access-token": DHAN_ACCESS_TOKEN,
+        "client-id": DHAN_CLIENT_ID,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    for attempt in range(retries + 1):
+        with _rate_lock:
+            now = time.monotonic()
+            wait = MIN_REQ_INTERVAL - (now - _last_call_ts)
+            if wait > 0:
+                time.sleep(wait)
+            _last_call_ts = time.monotonic()
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=15)
+            if resp.status_code == 429:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            data = resp.json()
+            if isinstance(data, dict) and data.get("errorCode") == "RL001":
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            if attempt == retries:
+                return {}
+            time.sleep(0.5)
+    return {}
+
+
+# ==========================================
+# 3. AUTO-DISCOVER ALL F&O STOCKS + 3 INDICES
+# ==========================================
+def resolve_index_ids(df_master: pd.DataFrame) -> list:
+    """Finds NIFTY, BANKNIFTY, and FINNIFTY security IDs in IDX_I / NSE Index segment."""
+    idx_df = df_master[
+        (df_master["SEM_EXM_EXCH_ID"] == "NSE") &
+        (df_master["SEM_SEGMENT"].isin(["I", "IDX_I"]))
+    ].copy()
+
+    targets = [
+        ("NIFTY", ["NIFTY", "NIFTY 50"], "13"),
+        ("BANKNIFTY", ["BANKNIFTY", "NIFTY BANK"], "25"),
+        ("FINNIFTY", ["FINNIFTY", "NIFTY FIN SERVICE"], "27"),
+    ]
+    rows = []
+    for label, aliases, fallback_id in targets:
+        sec_id = fallback_id
+        if not idx_df.empty:
+            sym_col = idx_df["SEM_TRADING_SYMBOL"].astype(str).str.upper().str.strip()
+            name_col = idx_df["SM_SYMBOL_NAME"].astype(str).str.upper().str.strip() if "SM_SYMBOL_NAME" in idx_df.columns else sym_col
+            match = idx_df[sym_col.isin(aliases) | name_col.isin(aliases)]
+            if not match.empty:
+                sec_id = str(match.iloc[0]["SEM_SMST_SECURITY_ID"]).strip()
+        rows.append({
+            "symbol": label,
+            "security_id": sec_id,
+            "exchange_segment": "IDX_I",
+            "instrument": "INDEX",
+        })
+    return rows
+
+
+def build_or_load_fno_universe(today_str: str) -> pd.DataFrame:
+    """
+    Downloads DhanHQ scrip master once per day to extract all active NSE F&O stocks
+    (from OPTSTK underlyings mapped to NSE_EQ) + NIFTY, BANKNIFTY, FINNIFTY.
+    """
+    if UNIVERSE_FILE.exists():
+        try:
+            cached = pd.read_csv(UNIVERSE_FILE)
+            if not cached.empty and "updated_date" in cached.columns and cached["updated_date"].iloc[0] == today_str:
+                return cached
+        except Exception:
+            pass
+
+    print("[UNIVERSE] Downloading DhanHQ scrip master to build active NSE F&O stock list...")
+    resp = requests.get(SCRIP_MASTER_URL, timeout=30)
+    resp.raise_for_status()
+
+    usecols = [
+        "SEM_EXM_EXCH_ID",
+        "SEM_SEGMENT",
+        "SEM_SMST_SECURITY_ID",
+        "SEM_INSTRUMENT_NAME",
+        "SEM_TRADING_SYMBOL",
+        "SEM_SERIES",
+        "SM_SYMBOL_NAME",
+    ]
+    df_m = pd.read_csv(io.StringIO(resp.text), usecols=lambda c: c in usecols, low_memory=False)
+
+    # 1. Extract all unique F&O stock underlying tickers from NSE Derivatives (OPTSTK)
+    fno_deriv = df_m[
+        (df_m["SEM_EXM_EXCH_ID"] == "NSE") &
+        (df_m["SEM_SEGMENT"] == "D") &
+        (df_m["SEM_INSTRUMENT_NAME"] == "OPTSTK")
+    ]
+    fno_underlyings = set(
+        fno_deriv["SEM_TRADING_SYMBOL"]
+        .dropna()
+        .astype(str)
+        .str.split("-")
+        .str[0]
+        .str.strip()
+        .str.upper()
+    )
+
+    # 2. Map those F&O tickers to NSE Cash Equity (NSE_EQ, series EQ) for clean intraday OHLCV + CPR
+    nse_eq = df_m[
+        (df_m["SEM_EXM_EXCH_ID"] == "NSE") &
+        (df_m["SEM_SEGMENT"] == "E") &
+        (df_m["SEM_SERIES"].astype(str).str.upper() == "EQ")
+    ].copy()
+    nse_eq["clean_sym"] = nse_eq["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper()
+    matched_eq = nse_eq[nse_eq["clean_sym"].isin(fno_underlyings)].drop_duplicates(subset=["clean_sym"])
+
+    universe_rows = resolve_index_ids(df_m)
+    for _, r in matched_eq.sort_values("clean_sym").iterrows():
+        universe_rows.append({
+            "symbol": r["clean_sym"],
+            "security_id": str(r["SEM_SMST_SECURITY_ID"]).strip(),
+            "exchange_segment": "NSE_EQ",
+            "instrument": "EQUITY",
+        })
+
+    universe_df = pd.DataFrame(universe_rows)
+    universe_df["updated_date"] = today_str
+    universe_df.to_csv(UNIVERSE_FILE, index=False)
+    print(f"[UNIVERSE] Built {len(universe_df)} instruments (3 indices + {len(universe_df) - 3} F&O stocks).")
+    return universe_df
+
+
+# ==========================================
+# 4. STATE MANAGEMENT (ANTI-DUPLICATE, 2/DAY CAP & CPR CACHE)
 # ==========================================
 def load_state(today_str: str) -> dict:
     if STATE_FILE.exists():
         try:
             data = json.loads(STATE_FILE.read_text())
             if data.get("date") == today_str:
+                data.setdefault("cpr_cache", {})
+                data.setdefault("counts", {})
+                data.setdefault("sent_keys", [])
                 return data
         except Exception:
             pass
-    return {"date": today_str, "counts": {}, "sent_keys": []}
+    return {"date": today_str, "counts": {}, "sent_keys": [], "cpr_cache": {}}
 
 
 def save_state(state: dict):
@@ -68,7 +221,7 @@ def save_state(state: dict):
 
 
 # ==========================================
-# 3. TELEGRAM ALERT SENDER
+# 5. TELEGRAM ALERT SENDER
 # ==========================================
 def send_telegram(message: str) -> bool:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -89,19 +242,9 @@ def send_telegram(message: str) -> bool:
 
 
 # ==========================================
-# 4. DHANHQ V2 HISTORICAL & INTRADAY DATA
+# 6. DHANHQ V2 DATA FETCHERS
 # ==========================================
-def dhan_headers() -> dict:
-    return {
-        "access-token": DHAN_ACCESS_TOKEN,
-        "client-id": DHAN_CLIENT_ID,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-
-
 def fetch_prev_day_cpr(sec_id: str, seg: str, instr: str, today_dt: datetime) -> tuple:
-    """Fetches last 10 days of daily candles to extract previous session High/Low/Close."""
     from_date = (today_dt - timedelta(days=10)).strftime("%Y-%m-%d")
     to_date   = today_dt.strftime("%Y-%m-%d")
     payload = {
@@ -112,8 +255,7 @@ def fetch_prev_day_cpr(sec_id: str, seg: str, instr: str, today_dt: datetime) ->
         "fromDate": from_date,
         "toDate": to_date,
     }
-    resp = requests.post("https://api.dhan.co/v2/charts/historical", headers=dhan_headers(), json=payload, timeout=15)
-    data = resp.json()
+    data = dhan_post("https://api.dhan.co/v2/charts/historical", payload)
     if "timestamp" not in data or len(data["timestamp"]) == 0:
         return np.nan, np.nan
 
@@ -130,14 +272,13 @@ def fetch_prev_day_cpr(sec_id: str, seg: str, instr: str, today_dt: datetime) ->
         return np.nan, np.nan
 
     last = prev_days.iloc[-1]
-    pivot = (last["high"] + last["low"] + last["close"]) / 3.0
-    bc    = (last["high"] + last["low"]) / 2.0
+    pivot = (float(last["high"]) + float(last["low"]) + float(last["close"])) / 3.0
+    bc    = (float(last["high"]) + float(last["low"])) / 2.0
     tc    = (pivot - bc) + pivot
-    return max(tc, bc), min(tc, bc)
+    return float(max(tc, bc)), float(min(tc, bc))
 
 
 def fetch_intraday_5m(sec_id: str, seg: str, instr: str, today_dt: datetime) -> pd.DataFrame:
-    """Fetches 7 days of 5-minute candles so ATR, EMA, ADX, and Supertrend are fully warmed up."""
     from_date = (today_dt - timedelta(days=7)).strftime("%Y-%m-%d 09:15:00")
     to_date   = today_dt.strftime("%Y-%m-%d %H:%M:%S")
     payload = {
@@ -148,8 +289,7 @@ def fetch_intraday_5m(sec_id: str, seg: str, instr: str, today_dt: datetime) -> 
         "fromDate": from_date,
         "toDate": to_date,
     }
-    resp = requests.post("https://api.dhan.co/v2/charts/intraday", headers=dhan_headers(), json=payload, timeout=15)
-    data = resp.json()
+    data = dhan_post("https://api.dhan.co/v2/charts/intraday", payload)
     if "timestamp" not in data or len(data["timestamp"]) < 30:
         return pd.DataFrame()
 
@@ -161,12 +301,11 @@ def fetch_intraday_5m(sec_id: str, seg: str, instr: str, today_dt: datetime) -> 
         "close": data["close"],
         "volume": data.get("volume", [0] * len(data["timestamp"])),
     })
-    df = df.sort_values("datetime").reset_index(drop=True)
-    return df
+    return df.sort_values("datetime").reset_index(drop=True)
 
 
 # ==========================================
-# 5. INDICATOR ENGINE (MATCHES PINE & BACKTEST)
+# 7. INDICATOR ENGINE (MATCHES PINE & BACKTEST)
 # ==========================================
 def wilder_rma(series: pd.Series, length: int) -> pd.Series:
     return series.ewm(alpha=1.0 / length, min_periods=length, adjust=False).mean()
@@ -255,11 +394,9 @@ def evaluate_signal(symbol: str, df: pd.DataFrame, cpr_top: float, cpr_bot: floa
         hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
         df["vwap"] = hlc3.groupby(df["date"]).expanding().mean().reset_index(level=0, drop=True)
 
-    # Index -2 = Candle 1 (Impulse), Index -1 = Candle 2 (Retest Hold), Now = Candle 3 Open
     c1 = df.iloc[-2]
     c2 = df.iloc[-1]
 
-    # Must belong to today's session (no overnight gap setups)
     today_date = now_ist.date()
     if c1["date"] != today_date or c2["date"] != today_date:
         return None
@@ -313,11 +450,10 @@ def evaluate_signal(symbol: str, df: pd.DataFrame, cpr_top: float, cpr_bot: floa
             sl_price = entry_est + (float(c2["atr"]) * 0.75)
         tp_price = entry_est * (1.0 - TARGET_PCT / 100.0)
 
-    c2_bar_time = c2["datetime"].strftime("%H:%M")
     return {
         "symbol": symbol,
         "side": side,
-        "c2_time": c2_bar_time,
+        "c2_time": c2["datetime"].strftime("%H:%M"),
         "entry": round(entry_est, 2),
         "sl": round(sl_price, 2),
         "tp": round(tp_price, 2),
@@ -327,43 +463,80 @@ def evaluate_signal(symbol: str, df: pd.DataFrame, cpr_top: float, cpr_bot: floa
 
 
 # ==========================================
-# 6. TEST DIAGNOSTIC CHECK
+# 8. CONCURRENT SCAN WORKER
 # ==========================================
-def run_test_check(now_ist: datetime):
-    print("[TEST MODE] Verifying Telegram & DhanHQ API connectivity...")
-    cpr_top, cpr_bot = fetch_prev_day_cpr("13", "IDX_I", "INDEX", now_ist)
-    df_nifty = fetch_intraday_5m("13", "IDX_I", "INDEX", now_ist)
+def process_symbol(row_dict: dict, cached_cpr: list, now_ist: datetime) -> dict:
+    sym    = row_dict["symbol"]
+    sec_id = str(row_dict["security_id"])
+    seg    = row_dict["exchange_segment"]
+    instr  = row_dict["instrument"]
 
-    dhan_ok = (not np.isnan(cpr_top)) and (not df_nifty.empty)
-    nifty_last = round(float(df_nifty.iloc[-1]["close"]), 2) if not df_nifty.empty else "N/A"
-    cpr_str = f"TC: {round(cpr_top, 2)} | BC: {round(cpr_bot, 2)}" if not np.isnan(cpr_top) else "Failed (Check Token)"
+    if cached_cpr and len(cached_cpr) == 2 and cached_cpr[0] is not None:
+        cpr_top, cpr_bot = float(cached_cpr[0]), float(cached_cpr[1])
+        new_cpr = None
+    else:
+        cpr_top, cpr_bot = fetch_prev_day_cpr(sec_id, seg, instr, now_ist)
+        new_cpr = [cpr_top, cpr_bot] if not np.isnan(cpr_top) else None
 
+    if np.isnan(cpr_top):
+        return {"symbol": sym, "new_cpr": None, "signal": None}
+
+    df_5m = fetch_intraday_5m(sec_id, seg, instr, now_ist)
+    if df_5m.empty:
+        return {"symbol": sym, "new_cpr": new_cpr, "signal": None}
+
+    sig = evaluate_signal(sym, df_5m, cpr_top, cpr_bot, now_ist)
+    return {"symbol": sym, "new_cpr": new_cpr, "signal": sig}
+
+
+# ==========================================
+# 9. TEST DIAGNOSTIC CHECK
+# ==========================================
+def run_test_check(now_ist: datetime, universe_df: pd.DataFrame):
+    print("[TEST MODE] Verifying Telegram, DhanHQ Data API & F&O Universe...")
+    idx_rows = universe_df[universe_df["instrument"] == "INDEX"]
+    idx_status = []
+    dhan_ok = False
+
+    for _, r in idx_rows.iterrows():
+        sym = r["symbol"]
+        cpr_top, cpr_bot = fetch_prev_day_cpr(str(r["security_id"]), r["exchange_segment"], r["instrument"], now_ist)
+        df_5m = fetch_intraday_5m(str(r["security_id"]), r["exchange_segment"], r["instrument"], now_ist)
+        if not np.isnan(cpr_top) and not df_5m.empty:
+            dhan_ok = True
+            last_c = round(float(df_5m.iloc[-1]["close"]), 2)
+            idx_status.append(f"• <b>{sym}</b>: {last_c} (CPR {round(cpr_bot, 1)}–{round(cpr_top, 1)})")
+        else:
+            idx_status.append(f"• <b>{sym}</b>: ❌ No Data (Check ₹499 Data API / Token)")
+
+    fno_count = len(universe_df[universe_df["instrument"] == "EQUITY"])
     lines = [
-        "🧪 <b>TEST ALERT — Supertrend 50% Retest Scanner</b>",
+        "🧪 <b>TEST ALERT — All F&O + 3 Indices Scanner</b>",
         f"🕒 <b>Time:</b> {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}",
-        f"📡 <b>DhanHQ API:</b> {'✅ Connected' if dhan_ok else '❌ Error (Check DHAN_ACCESS_TOKEN)'}",
-        f"📈 <b>NIFTY Last 5m Close:</b> {nifty_last}",
-        f"📐 <b>NIFTY Prev-Day CPR:</b> {cpr_str}",
+        f"📡 <b>DhanHQ Data API:</b> {'✅ Connected' if dhan_ok else '❌ Inactive / Token Expired'}",
+        f"📋 <b>Universe Loaded:</b> 3 Indices + {fno_count} F&O Stocks",
+        *idx_status,
         f"⚙️ <b>Rules:</b> Max {MAX_TRADES_PER_DAY}/stock/day | Cutoff 14:15 IST | Target 0.7%",
-        "✅ <i>Telegram delivery confirmed!</i>",
     ]
-    sent = send_telegram("\n".join(lines))
-    print(f"[TEST MODE] Telegram sent={sent}, DhanHQ connected={dhan_ok}")
+    send_telegram("\n".join(lines))
+    print(f"[TEST MODE] Completed. DhanHQ connected={dhan_ok}, Universe={len(universe_df)}")
 
 
 # ==========================================
-# 7. MAIN SCANNER LOOP
+# 10. MAIN SCANNER LOOP
 # ==========================================
 def main():
+    t_start = time.monotonic()
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
-    print(f"[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Starting Supertrend 50% Retest Scanner...")
+    print(f"[{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}] Starting Full F&O + 3 Indices Scanner...")
+
+    universe_df = build_or_load_fno_universe(today_str)
 
     if SEND_TEST:
-        run_test_check(now_ist)
+        run_test_check(now_ist, universe_df)
         return
 
-    # Enforce 09:25 to 14:15 IST entry window (needs at least 2 closed 5m bars: 09:15 & 09:20)
     if now_ist.weekday() >= 5:
         print("Weekend detected. Exiting.")
         return
@@ -374,58 +547,62 @@ def main():
         return
 
     state = load_state(today_str)
-    if not SYMBOLS_FILE.exists():
-        raise FileNotFoundError("symbols.csv not found.")
 
-    watchlist = pd.read_csv(SYMBOLS_FILE)
-    for _, row in watchlist.iterrows():
+    # Filter out symbols that already hit 2 alerts today
+    active_rows = []
+    for _, row in universe_df.iterrows():
         sym = str(row["symbol"]).strip()
-        sec_id = str(row["security_id"]).strip()
-        seg = str(row["exchange_segment"]).strip()
-        instr = str(row["instrument"]).strip()
+        if state["counts"].get(sym, 0) < MAX_TRADES_PER_DAY:
+            active_rows.append(row.to_dict())
 
-        if state["counts"].get(sym, 0) >= MAX_TRADES_PER_DAY:
-            print(f"[{sym}] Daily cap ({MAX_TRADES_PER_DAY}) reached. Skipping.")
-            continue
+    print(f"Scanning {len(active_rows)} active symbols (CPR cached for {len(state['cpr_cache'])} symbols)...")
 
-        try:
-            cpr_top, cpr_bot = fetch_prev_day_cpr(sec_id, seg, instr, now_ist)
-            time.sleep(0.25)  # Respect DhanHQ rate limit
-            df_5m = fetch_intraday_5m(sec_id, seg, instr, now_ist)
-            time.sleep(0.25)
+    alerts_sent = 0
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = {
+            executor.submit(process_symbol, r, state["cpr_cache"].get(r["symbol"]), now_ist): r["symbol"]
+            for r in active_rows
+        }
+        for future in as_completed(futures):
+            sym = futures[future]
+            try:
+                res = future.result()
+                if res["new_cpr"] is not None:
+                    state["cpr_cache"][sym] = res["new_cpr"]
 
-            if df_5m.empty:
-                print(f"[{sym}] No intraday data returned.")
-                continue
+                sig = res["signal"]
+                if sig:
+                    dedup_key = f"{today_str}_{sym}_{sig['side']}_{sig['c2_time']}"
+                    if dedup_key in state["sent_keys"]:
+                        continue
+                    if state["counts"].get(sym, 0) >= MAX_TRADES_PER_DAY:
+                        continue
 
-            sig = evaluate_signal(sym, df_5m, cpr_top, cpr_bot, now_ist)
-            if sig:
-                dedup_key = f"{today_str}_{sym}_{sig['side']}_{sig['c2_time']}"
-                if dedup_key in state["sent_keys"]:
-                    continue
+                    trade_num = state["counts"].get(sym, 0) + 1
+                    state["counts"][sym] = trade_num
+                    state["sent_keys"].append(dedup_key)
 
-                trade_num = state["counts"].get(sym, 0) + 1
-                state["counts"][sym] = trade_num
-                state["sent_keys"].append(dedup_key)
+                    icon = "🟢" if sig["side"] == "CE" else "🔴"
+                    tag  = "INDEX" if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY") else "F&O"
+                    lines = [
+                        f"{icon} <b>BUY {sig['side']} — {sym}</b> [{tag}] (#{trade_num}/{MAX_TRADES_PER_DAY})",
+                        f"⏱ <b>Setup Confirmed:</b> {sig['c2_time']} IST bar",
+                        f"🎯 <b>Ref Entry:</b> {sig['entry']}",
+                        f"✅ <b>Target (0.7%):</b> {sig['tp']}",
+                        f"🛑 <b>Stop Loss:</b> {sig['sl']}",
+                        f"📊 <b>ADX(14):</b> {sig['adx']} | <b>VWAP:</b> {sig['vwap']}",
+                        "⚠️ <i>Square off by 15:15 IST or on Supertrend flip</i>",
+                    ]
+                    send_telegram("\n".join(lines))
+                    alerts_sent += 1
+                    print(f"[ALERT SENT] {sym} {sig['side']} @ {sig['entry']}")
 
-                icon = "🟢" if sig["side"] == "CE" else "🔴"
-                lines = [
-                    f"{icon} <b>BUY {sig['side']} — {sym}</b> (Trade #{trade_num}/{MAX_TRADES_PER_DAY})",
-                    f"⏱ <b>Setup Confirmed:</b> {sig['c2_time']} IST bar",
-                    f"🎯 <b>Ref Entry:</b> {sig['entry']}",
-                    f"✅ <b>Target (0.7%):</b> {sig['tp']}",
-                    f"🛑 <b>Stop Loss:</b> {sig['sl']}",
-                    f"📊 <b>ADX(14):</b> {sig['adx']} | <b>VWAP:</b> {sig['vwap']}",
-                    "⚠️ <i>Square off by 15:15 IST or on Supertrend flip</i>",
-                ]
-                send_telegram("\n".join(lines))
-                print(f"[ALERT SENT] {sym} {sig['side']} @ {sig['entry']}")
-
-        except Exception as e:
-            print(f"[ERROR] Failed processing {sym}: {e}")
+            except Exception as e:
+                print(f"[ERROR] {sym}: {e}")
 
     save_state(state)
-    print("Scan complete.")
+    elapsed = round(time.monotonic() - t_start, 1)
+    print(f"Scan complete in {elapsed}s. Alerts sent: {alerts_sent}.")
 
 
 if __name__ == "__main__":

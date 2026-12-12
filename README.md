@@ -1,14 +1,15 @@
-# Supertrend 50% Retest Scanner (DhanHQ + Telegram + GitHub Actions)
+# Supertrend 50% Retest Scanner — All NSE F&O Stocks + 3 Indices (DhanHQ Live)
 
-Automated 5-minute NSE intraday scanner for the **Supertrend (10, 2.0) + 50% Candle Retest + CPR + VWAP + ADX + 20 EMA** setup with a strict **0.7% target**, **14:15 IST entry cutoff**, and **max 2 alerts per symbol per day**.
+Scans **all active NSE F&O stocks (~210–225 stocks)** plus **NIFTY, BANKNIFTY, and FINNIFTY** every 5 minutes during NSE entry hours (`09:25 – 14:15 IST`) using DhanHQ v2 live data.
 
-## Setup Instructions
+## How It Handles All ~220 F&O Stocks Inside a 5-Minute Window
+1. **Auto-Updated F&O Universe (`fno_universe.csv`):** Once per day, `bot.py` downloads DhanHQ's official scrip master (`https://images.dhan.co/api-data/api-scrip-master.csv`), extracts every active NSE `OPTSTK` underlying symbol, maps it to its `NSE_EQ` `SEM_SMST_SECURITY_ID`, and appends `NIFTY`, `BANKNIFTY`, and `FINNIFTY`.
+2. **Cached Daily CPR:** Previous-day `TC` and `BC` levels are fetched once per day (after `09:15 IST`) and saved inside `alert_state.json` so subsequent 5-minute runs only need 1 API call per stock instead of 2.
+3. **Concurrent Rate-Limited Worker Pool:** Uses 4 worker threads throttled to `~4.5 requests/sec` (strictly under DhanHQ's `5 req/sec` Data API limit), scanning the entire F&O universe in **~45–55 seconds**.
 
-1. **Create a Private GitHub Repository** and upload all files from this ZIP archive (preserving the `.github/workflows/scanner.yml` folder structure).
-2. **Add GitHub Repository Secrets** (`Settings` -> `Secrets and variables` -> `Actions` -> `New repository secret`):
-   - `DHAN_CLIENT_ID`: Your DhanHQ Client ID
-   - `DHAN_ACCESS_TOKEN`: Your active DhanHQ Access Token
-   - `TG_BOT_TOKEN`: Your Telegram Bot Token from `@BotFather`
-   - `TG_CHAT_ID`: Your Telegram Chat ID or Channel ID
-3. **Verify Workflow Permissions:** Go to `Settings` -> `Actions` -> `General` -> `Workflow permissions` and ensure **Read and write permissions** is selected so `alert_state.json` can save state between runs.
-4. **Test Manually:** Open the **Actions** tab, select **Supertrend 50% Retest Scanner**, and click **Run workflow**.
+## Required GitHub Secrets
+Add these under **Settings → Secrets and variables → Actions**:
+- `DHAN_CLIENT_ID`
+- `DHAN_ACCESS_TOKEN` *(Requires active DhanHQ Data API subscription; refresh daily before 09:15 IST)*
+- `TG_BOT_TOKEN`
+- `TG_CHAT_ID`
