@@ -2,10 +2,10 @@ name: Supertrend 50% Retest Scanner (All F&O + 3 Indices)
 
 on:
   schedule:
-    # Runs every 5 minutes during NSE market hours (09:25 to 14:15 IST = 03:55 to 08:45 UTC), Monday to Friday
+    # Runs every 5 minutes during NSE market hours (09:25 to 15:15 IST = 03:55 to 09:45 UTC), Monday to Friday
     - cron: '55 3 * * 1-5'
-    - cron: '*/5 4-7 * * 1-5'
-    - cron: '0-20/5 8 * * 1-5'
+    - cron: '*/5 4-8 * * 1-5'
+    - cron: '0-45/5 9 * * 1-5'
   workflow_dispatch:
     inputs:
       send_test:
